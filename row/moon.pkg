@@ -1,0 +1,9 @@
+import {
+  "graft-contrib/briar",
+}
+
+import {
+  "graft-contrib/briar",
+} for "test"
+
+pkgtype(kind: "library")

@@ -1,0 +1,262 @@
+///|
+pub(all) struct MiniSpan {
+  file : String
+  line : Int32
+  col : Int32
+  len : Int32
+}
+
+///|
+fn mini_to_briar(s : MiniSpan) -> @briar.SourceSpan {
+  @briar.SourceSpan::new(
+    s.file,
+    s.line,
+    s.col,
+    end_line=s.line,
+    end_col=s.col + s.len,
+  )
+}
+
+///|
+#@briar.diagnostic(pkg="@briar")
+pub(all) suberror InnerParseError {
+  #@briar.error("P001", "unexpected token '{tok}'")
+  #@briar.label(span, "unexpected here")
+  UnexpectedToken(tok~ : String, span~ : @briar.SourceSpan)
+}
+
+///|
+fn build_custom_diag(code_num : Int32, detail : String) -> @briar.Report {
+  @briar.Report::error("C\{code_num}", "custom: \{detail}").with_note(
+    "from custom builder",
+  )
+}
+
+///|
+#@briar.diagnostic(pkg="@briar")
+pub(all) suberror CheckError {
+  #@briar.error("E001", "unbound identifier '{name}'")
+  #@briar.label(span, "not found in scope")
+  #@briar.secondary(prev_span, "similar name defined here", opt=true)
+  #@briar.note("checked local bindings")
+  #@briar.help("did you mean '{hint}'?")
+  #@briar.suggest(
+    span,
+    "{hint}",
+    "replace with '{hint}'",
+    applicability="MaybeIncorrect"
+  )
+  Unbound(
+    name~ : String,
+    span~ : @briar.SourceSpan,
+    prev_span~ : @briar.SourceSpan?,
+    hint~ : String,
+  )
+  #@briar.warning("W002", "unused variable '{0}'")
+  Unused(String)
+  #@briar.report(severity="note", code="N003", msg="info message {{escaped}}")
+  Info
+  #@briar.transparent
+  Parse(InnerParseError)
+  #@briar.custom("build_custom_diag")
+  Custom(Int32, String)
+}
+
+///|
+#@briar.diagnostic(pkg="@briar", span_fn="mini_to_briar")
+pub(all) suberror SpanConvError {
+  #@briar.error("S001", "bad literal '{lit}'")
+  #@briar.label(loc, "cannot parse")
+  BadLit(lit~ : String, loc~ : MiniSpan)
+}
+
+///|
+#@briar.diagnostic(
+  pkg="@briar",
+  code="M001",
+  msg="type mismatch: expected {expected}, found {actual}",
+  help="convert the value"
+)
+pub(all) struct MismatchDiag {
+  expected : String
+  actual : String
+  #@briar.label("found {actual}")
+  span : @briar.SourceSpan
+  #@briar.suggest("{expected}", "replace with {expected}")
+  fix_span : @briar.SourceSpan
+}
+
+///|
+#@briar.diagnostic(pkg="@briar", show=false)
+pub(all) enum CustomShowErr {
+  #@briar.error("X001", "plain message")
+  Plain
+}
+
+///|
+pub impl Show for CustomShowErr with fn output(self, logger) {
+  match self {
+    Plain => logger.write_string("handwritten-show")
+  }
+}
+
+///|
+pub extend CustomShowErr with Show::{output, to_string}
+
+///|
+#@briar.diagnostic(pkg="@briar")
+priv suberror PrivateErr {
+  #@briar.error("PR01", "private failure: {reason}")
+  Fail(reason~ : String)
+}
+
+///|
+test "briar Diagnostic derive end-to-end: suberror, transparent, custom, opt span, render, JSON" {
+  let cache = @briar.SourceCache::new()
+  cache.add_file("app.gmbt", "let foo = 1\nlet x = fo + 2\n")
+  let sp_fo = @briar.SourceSpan::new("app.gmbt", 2, 9, end_line=2, end_col=11)
+  let sp_foo = @briar.SourceSpan::new("app.gmbt", 1, 5, end_line=1, end_col=8)
+
+  let unbound : CheckError = Unbound(
+    name="fo",
+    span=sp_fo,
+    prev_span=Some(sp_foo),
+    hint="foo",
+  )
+  assert_eq(unbound.to_string(), "[E001] unbound identifier 'fo'")
+  let rendered = @briar.render(unbound, cache)
+  assert_true(rendered.contains("Error: [E001] unbound identifier 'fo'"))
+  assert_true(rendered.contains("not found in scope"))
+  assert_true(rendered.contains("similar name defined here"))
+  assert_true(rendered.contains("checked local bindings"))
+  assert_true(rendered.contains("did you mean 'foo'?"))
+  assert_true(rendered.contains("replace with 'foo'"))
+
+  let json_out = ToJson::to_json(
+    [unbound].map(@briar.Diagnostic::to_report),
+  ).stringify()
+  assert_true(json_out.contains("\"code\":\"E001\""))
+  assert_true(json_out.contains("\"applicability\":\"maybe-incorrect\""))
+
+  // Optional secondary span omitted when None.
+  let unbound_no_prev : CheckError = Unbound(
+    name="fo",
+    span=sp_fo,
+    prev_span=None,
+    hint="foo",
+  )
+  assert_eq(unbound_no_prev.to_report().labels.length(), 1)
+
+  // Warning, note (escaped braces), transparent, custom.
+  let warn : CheckError = Unused("tmp")
+  assert_eq(warn.to_report().severity, @briar.Severity::Warning)
+  assert_eq(warn.to_string(), "[W002] unused variable 'tmp'")
+
+  let info : CheckError = Info
+  assert_eq(info.to_report().severity, @briar.Severity::Note)
+  assert_eq(info.to_string(), "[N003] info message {escaped}")
+
+  let parsed_err : CheckError = Parse(UnexpectedToken(tok="@", span=sp_fo))
+  assert_eq(parsed_err.to_string(), "[P001] unexpected token '@'")
+  assert_eq(parsed_err.to_report().code, "P001")
+
+  let custom_err : CheckError = Custom(42, "oops")
+  assert_eq(custom_err.to_string(), "[C42] custom: oops")
+  assert_eq(custom_err.to_report().notes, ["from custom builder"])
+
+  let all_rendered = @briar.render_all([warn, info, parsed_err], cache)
+  assert_true(all_rendered.contains("Warning: [W002]"))
+  assert_true(all_rendered.contains("Note: [N003]"))
+  assert_true(all_rendered.contains("Error: [P001]"))
+}
+
+///|
+test "briar Diagnostic derive end-to-end: span_fn, struct, show=false, private, and Report self-impl" {
+  let cache = @briar.SourceCache::new()
+  cache.add_file("demo.gmbt", "let n = 12x\n")
+  let sp = @briar.SourceSpan::new("demo.gmbt", 1, 9, end_line=1, end_col=12)
+
+  // span_fn conversion
+  let lit_err : SpanConvError = BadLit(
+    lit="12x",
+    loc={ file: "demo.gmbt", line: 1, col: 9, len: 3, },
+  )
+  assert_eq(lit_err.to_string(), "[S001] bad literal '12x'")
+  let lit_out = @briar.render(lit_err, cache)
+  assert_true(lit_out.contains("cannot parse"))
+
+  // Record struct diagnostic
+  let mm : MismatchDiag = {
+    expected: "Int",
+    actual: "String",
+    span: sp,
+    fix_span: sp,
+  }
+  assert_eq(mm.to_string(), "[M001] type mismatch: expected Int, found String")
+  let mm_out = @briar.render(mm, cache)
+  assert_true(mm_out.contains("found String"))
+  assert_true(mm_out.contains("convert the value"))
+  assert_true(mm_out.contains("replace with Int"))
+
+  // show=false preserves hand-written Show
+  let cs : CustomShowErr = Plain
+  assert_eq(cs.to_string(), "handwritten-show")
+  assert_eq(cs.to_report().code, "X001")
+
+  // Private suberror
+  let pe : PrivateErr = Fail(reason="secret")
+  assert_eq(pe.to_report().code, "PR01")
+  assert_eq(pe.to_string(), "[PR01] private failure: secret")
+
+  // Report implements Diagnostic directly
+  let rep = @briar.Report::error("R001", "direct")
+  assert_eq(@briar.Diagnostic::to_report(rep), rep)
+}
+
+///|
+#@briar.diagnostic(pkg="@briar")
+pub(all) enum GenericWrapErr[T] {
+  #@briar.transparent
+  Wrapped(T)
+  #@briar.error("G001", "bad value: {val}")
+  Direct(val~ : T)
+}
+
+///|
+#@briar.diagnostic(pkg="@briar", code="G002", msg="expected {expected}")
+pub(all) struct GenericMismatch[T, Tag] {
+  expected : T
+  tag : Tag
+  #@briar.label("mismatch here")
+  span : @briar.SourceSpan
+}
+
+///|
+test "briar Diagnostic derive end-to-end: generic enum and generic struct" {
+  let cache = @briar.SourceCache::new()
+  cache.add_file("main.gmbt", "let x = foo\n")
+  let sp = @briar.SourceSpan::new("main.gmbt", 1, 9, end_line=1, end_col=12)
+
+  let inner : InnerParseError = UnexpectedToken(tok="foo", span=sp)
+  let wrapped : GenericWrapErr[InnerParseError] = Wrapped(inner)
+  assert_eq(wrapped.to_report().code, "P001")
+  assert_eq(wrapped.to_string(), "[P001] unexpected token 'foo'")
+
+  let direct : GenericWrapErr[InnerParseError] = Direct(val=inner)
+  assert_eq(direct.to_report().code, "G001")
+  assert_eq(
+    direct.to_string(),
+    "[G001] bad value: [P001] unexpected token 'foo'",
+  )
+
+  let gm : GenericMismatch[Int32, String] = {
+    expected: 42,
+    tag: "ctx",
+    span: sp,
+  }
+  assert_eq(gm.tag, "ctx")
+  assert_eq(gm.to_string(), "[G002] expected 42")
+  let rendered = @briar.render(gm, cache)
+  assert_true(rendered.contains("Error: [G002] expected 42"))
+  assert_true(rendered.contains("mismatch here"))
+}

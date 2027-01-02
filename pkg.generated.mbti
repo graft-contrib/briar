@@ -1,0 +1,220 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/briar"
+
+import {
+  "graft-contrib/cli/ansi",
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn display_col_offset(String, Int32, tab_width? : Int32) -> Int32
+
+pub fn display_end_caret_offset(String, Int32, tab_width? : Int32) -> Int32
+
+pub fn display_span_width(String, Int32, Int32, tab_width? : Int32) -> Int32
+
+pub fn expand_tabs(String, tab_width? : Int32) -> String
+
+pub fn[T : Diagnostic] render(T, SourceCache, config? : RenderConfig) -> String
+
+pub fn[T : Diagnostic] render_all(Array[T], SourceCache, config? : RenderConfig) -> String
+
+pub fn[T : Diagnostic] write(T, SourceCache, &Logger, config? : RenderConfig) -> Unit
+
+pub fn[T : Diagnostic] write_all(Array[T], SourceCache, &Logger, config? : RenderConfig) -> Unit
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Applicability {
+  MachineApplicable
+  MaybeIncorrect
+  HasPlaceholders
+  Unspecified
+}
+pub fn Applicability::as_str(Self) -> String
+pub fn Applicability::to_json(Self) -> @json.Json
+pub impl @json.ToJson for Applicability
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DisplayStyle {
+  Boxed
+  Gutter
+  Compact
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Glyphs {
+  hbar : String
+  vbar : String
+  top_left : String
+  mid_left : String
+  bot_left : String
+  bot_right : String
+  tee_down : String
+  ellipsis : String
+  collapse : String
+  primary_underline : String
+  primary_caret : String
+  secondary_underline : String
+  secondary_caret : String
+  arrow_tail : String
+  header_open : String
+  header_close : String
+  file_pointer : String
+  footer_prefix : String
+  diff_remove : String
+  diff_add : String
+}
+pub fn Glyphs::ascii() -> Self
+pub fn Glyphs::double() -> Self
+pub fn Glyphs::heavy() -> Self
+pub fn Glyphs::rounded() -> Self
+pub fn Glyphs::square() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Label {
+  span : SourceSpan
+  message : String
+  primary : Bool
+  color : @ansi.AnsiColor?
+}
+pub fn Label::primary(SourceSpan, String, color? : @ansi.AnsiColor) -> Self
+pub fn Label::secondary(SourceSpan, String, color? : @ansi.AnsiColor) -> Self
+pub fn Label::to_json(Self) -> @json.Json
+pub fn Label::with_color(Self, @ansi.AnsiColor) -> Self
+pub impl @json.ToJson for Label
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LabelAttach {
+  Start
+  Middle
+  End
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RenderConfig {
+  color_level : @ansi.ColorLevel
+  hyperlinks : Bool
+  display_style : DisplayStyle
+  glyphs : Glyphs
+  theme : Theme
+  label_attach : LabelAttach
+  underlines : Bool
+  context_lines : Int32
+  tab_width : Int32
+  min_gutter_width : Int32
+  multiline_collapse : Int32?
+}
+pub fn RenderConfig::ascii(color_level? : @ansi.ColorLevel) -> Self
+pub fn RenderConfig::colored(@ansi.ColorLevel, hyperlinks? : Bool) -> Self
+pub fn RenderConfig::compact(color_level? : @ansi.ColorLevel) -> Self
+pub fn RenderConfig::for_mode(Bool, @ansi.ColorMode) -> Self
+pub fn RenderConfig::gutter(color_level? : @ansi.ColorLevel) -> Self
+pub fn RenderConfig::plain() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Report {
+  severity : Severity
+  code : String
+  message : String
+  labels : Array[Label]
+  notes : Array[String]
+  helps : Array[String]
+  suggestions : Array[Suggestion]
+}
+pub fn Report::error(String, String) -> Self
+pub fn Report::help(String, String) -> Self
+pub fn Report::note(String, String) -> Self
+pub fn Report::push_help(Self, String) -> Unit
+pub fn Report::push_label(Self, SourceSpan, String, color? : @ansi.AnsiColor) -> Unit
+pub fn Report::push_note(Self, String) -> Unit
+pub fn Report::push_secondary(Self, SourceSpan, String, color? : @ansi.AnsiColor) -> Unit
+pub fn Report::push_suggestion(Self, SourceSpan, String, String, applicability? : Applicability) -> Unit
+pub fn Report::to_json(Self) -> @json.Json
+pub fn Report::to_report(Self) -> Self
+pub fn Report::warning(String, String) -> Self
+pub fn Report::with_help(Self, String) -> Self
+pub fn Report::with_label(Self, SourceSpan, String, color? : @ansi.AnsiColor) -> Self
+pub fn Report::with_note(Self, String) -> Self
+pub fn Report::with_secondary(Self, SourceSpan, String, color? : @ansi.AnsiColor) -> Self
+pub fn Report::with_suggestion(Self, SourceSpan, String, String, applicability? : Applicability) -> Self
+pub impl Diagnostic for Report
+pub impl @json.ToJson for Report
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Severity {
+  Error
+  Warning
+  Note
+  Help
+}
+pub fn Severity::as_str(Self) -> String
+pub fn Severity::title(Self) -> String
+pub fn Severity::to_json(Self) -> @json.Json
+pub impl @json.ToJson for Severity
+
+type SourceCache
+pub fn SourceCache::add_file(Self, String, String) -> Unit
+pub fn SourceCache::has_file(Self, String) -> Bool
+pub fn SourceCache::line_at(Self, String, Int32) -> String?
+pub fn SourceCache::line_count(Self, String) -> Int32
+pub fn SourceCache::new() -> Self
+pub fn SourceCache::span_from_offsets(Self, String, Int32, Int32) -> SourceSpan
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SourceSpan {
+  file : String
+  start_line : Int32
+  start_col : Int32
+  end_line : Int32
+  end_col : Int32
+}
+pub fn SourceSpan::cover(Self, Self) -> Self
+pub fn SourceSpan::insert(String, Int32, Int32) -> Self
+pub fn SourceSpan::is_multiline(Self) -> Bool
+pub fn SourceSpan::is_single_line(Self) -> Bool
+pub fn SourceSpan::new(String, Int32, Int32, end_line? : Int32, end_col? : Int32) -> Self
+pub fn SourceSpan::point(String, Int32, Int32) -> Self
+pub fn SourceSpan::to_json(Self) -> @json.Json
+pub impl @json.ToJson for SourceSpan
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Suggestion {
+  span : SourceSpan
+  replacement : String
+  message : String
+  applicability : Applicability
+}
+pub fn Suggestion::new(SourceSpan, String, String, applicability? : Applicability) -> Self
+pub fn Suggestion::to_json(Self) -> @json.Json
+pub impl @json.ToJson for Suggestion
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Theme {
+  error : @ansi.Style
+  warning : @ansi.Style
+  note : @ansi.Style
+  help : @ansi.Style
+  message : @ansi.Style
+  frame : @ansi.Style
+  line_number : @ansi.Style
+  source : @ansi.Style
+  context : @ansi.Style
+  note_tag : @ansi.Style
+  help_tag : @ansi.Style
+  diff_remove : @ansi.Style
+  diff_add : @ansi.Style
+  secondary_palette : Array[@ansi.Style]
+}
+pub fn Theme::default() -> Self
+pub fn Theme::plain() -> Self
+
+// Type aliases
+
+// Traits
+pub(open) trait Diagnostic {
+  fn to_report(Self) -> Report
+}

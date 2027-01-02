@@ -1,0 +1,10 @@
+import {
+  "graft-contrib/cli/ansi",
+  "graft-contrib/unicode/width",
+}
+
+import {
+  "moonbitlang/core/json",
+} for "test"
+
+pkgtype(kind: "library")

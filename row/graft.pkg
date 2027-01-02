@@ -1,0 +1,7 @@
+// Public API exposes Graft-only match types, #graft.monomorph functions, NamedTuple/FromStruct, and All[...] bounds.
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/briar",
+  "graft-lang/std/tuple",
+}

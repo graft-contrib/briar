@@ -1,0 +1,221 @@
+///|
+/// Trait formatting a typed diagnostic context field for structured `= note:`
+/// metadata lines.
+pub(open) trait DiagnosticField {
+  fn format_diag_field(self : Self) -> String
+}
+
+///|
+pub impl DiagnosticField for String with fn format_diag_field(self) {
+  self
+}
+
+///|
+pub impl DiagnosticField for Int with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Int64 with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Int16 with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for UInt with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for UInt64 with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for UInt16 with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Byte with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Bool with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Double with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Float with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for Char with fn format_diag_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl DiagnosticField for @briar.Severity with fn format_diag_field(self) {
+  self.as_str()
+}
+
+///|
+pub impl DiagnosticField for @briar.SourceSpan with fn format_diag_field(self) {
+  if self.end_line > self.start_line {
+    "\{self.file}:\{self.start_line}:\{self.start_col}-\{self.end_line}:\{self.end_col}"
+  } else if self.end_col > self.start_col && self.end_col - self.start_col > 1 {
+    "\{self.file}:\{self.start_line}:\{self.start_col}-\{self.end_col}"
+  } else {
+    "\{self.file}:\{self.start_line}:\{self.start_col}"
+  }
+}
+
+///|
+pub impl[T : DiagnosticField] DiagnosticField for T? with fn format_diag_field(
+  self,
+) {
+  match self {
+    Some(v) => v.format_diag_field()
+    None => "<none>"
+  }
+}
+
+///|
+#doc(hidden)
+pub fn push_field_note(
+  report : @briar.Report,
+  key : String,
+  value : String,
+) -> Unit {
+  report.push_note("\{key} = \{value}")
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] push_row_notes(
+  report : @briar.Report,
+  ctx : R,
+) -> Unit where All[R, DiagnosticField] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(ctx)
+      push_field_note(
+        report,
+        @tuple.label_name[K](),
+        DiagnosticField::format_diag_field(v),
+      )
+      push_row_notes[Rest](report, rest)
+    }
+  }
+}
+
+///|
+/// Appends every field of `NamedTuple` `ctx` as a structured `= note: k = v`
+/// line on `report` with zero runtime reflection.
+#graft.monomorph
+pub fn[R : NamedTuple] attach_row_notes(
+  report : @briar.Report,
+  ctx : R,
+) -> @briar.Report where All[R, DiagnosticField] {
+  let out : @briar.Report = { ..report, notes: report.notes.copy(), }
+  push_row_notes[R](out, ctx)
+  out
+}
+
+///|
+/// Projects an accessible `pub(all) struct` `ctx` via `FromStruct[T]` and
+/// appends every field as a structured `= note: k = v` line on `report`.
+#graft.monomorph
+pub fn[T] attach_struct_notes(
+  report : @briar.Report,
+  ctx : T,
+) -> @briar.Report where All[FromStruct[T], DiagnosticField] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => attach_row_notes[R](report, @tuple.from_struct(ctx))
+    _ =>
+      @graft.compile_error!(
+        "briar/row: attach_struct_notes requires an accessible record struct",
+      )
+  }
+}
+
+///|
+/// Projects only the selected keys `Ks` from an accessible `pub(all) struct`
+/// `ctx` (unprojected fields need not implement `DiagnosticField`) and appends
+/// them as structured `= note: k = v` lines on `report`.
+#graft.monomorph
+pub fn[T, Ks : Tuple] attach_picked_notes(
+  report : @briar.Report,
+  ctx : T,
+) -> @briar.Report where All[@tuple.Pick[FromStruct[T], Ks], DiagnosticField] {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      attach_row_notes[@tuple.Pick[FromStruct[T], Ks]](
+        report,
+        @tuple.pick[R, Ks](@tuple.from_struct(ctx)),
+      )
+    _ =>
+      @graft.compile_error!(
+        "briar/row: attach_picked_notes requires an accessible record struct",
+      )
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] push_diag_reports(
+  diags : R,
+  out : Array[@briar.Report],
+) -> Unit where All[R, @briar.Diagnostic] {
+  #inline match R {
+    #() => ()
+    #(K : T, ..Rest) => {
+      let (head, tail) = @tuple.split_head(diags)
+      out.push(@briar.Diagnostic::to_report(head))
+      push_diag_reports[Rest](tail, out)
+    }
+  }
+}
+
+///|
+/// Collects a heterogeneous `NamedTuple` of `@briar.Diagnostic` values into an
+/// ordered `Array[@briar.Report]`, preserving every label, note, help, and
+/// suggestion.
+#graft.monomorph
+pub fn[R : NamedTuple] collect_diagnostics(
+  diags : R,
+) -> Array[@briar.Report] where All[R, @briar.Diagnostic] {
+  let out : Array[@briar.Report] = []
+  push_diag_reports[R](diags, out)
+  out
+}
+
+///|
+/// Collects every `@briar.Diagnostic` field of an accessible `pub(all) struct`
+/// via `FromStruct[T]` into an ordered `Array[@briar.Report]`.
+#graft.monomorph
+pub fn[T] collect_struct_diagnostics(
+  bundle : T,
+) -> Array[@briar.Report] where All[FromStruct[T], @briar.Diagnostic] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => collect_diagnostics[R](@tuple.from_struct(bundle))
+    _ =>
+      @graft.compile_error!(
+        "briar/row: collect_struct_diagnostics requires an accessible record struct",
+      )
+  }
+}

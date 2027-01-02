@@ -1,0 +1,1282 @@
+///|
+priv struct EmitCtx {
+  fields : Array[(String?, @elab.Ty)]
+  use_self : Bool
+  explicit_pkg : String?
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn briar_sym(explicit_pkg : String?, sym : String) -> @elab.Quote {
+  match explicit_pkg {
+    Some("") => { nodes: [Ident(raw_id(sym))], }
+    Some(alias_name) => {
+      let a = raw_id(alias_name)
+      let s = raw_id(sym)
+      { nodes: [Tokens("@"), Ident(a), Tokens("."), Ident(s)], }
+    }
+    None => { nodes: [Ident(@elab.Ident::pkg(BRIAR_PKG, sym))], }
+  }
+}
+
+///|
+fn trim_quote(q : @elab.Quote) -> @elab.Quote {
+  let n = q.nodes.length()
+  if n == 0 {
+    return q
+  }
+  let out : Array[@elab.QuoteNode] = []
+  for i, node in q.nodes {
+    match node {
+      Tokens(s) => {
+        let mut t = s
+        if i == 0 && t.has_prefix(" ") {
+          t = t.clamped_view(start=1, end=t.length()).to_owned()
+        }
+        if i == n - 1 && t.has_suffix(" ") {
+          t = t.clamped_view(start=0, end=t.length() - 1).to_owned()
+        }
+        if !t.is_empty() {
+          out.push(Tokens(t))
+        }
+      }
+      _ => out.push(node)
+    }
+  }
+  { nodes: out, }
+}
+
+///|
+fn vis_q(is_pub : Bool) -> @elab.Quote {
+  if is_pub {
+    { nodes: [Tokens("pub ")], }
+  } else {
+    @elab.Quote::empty()
+  }
+}
+
+///|
+fn priv_warn_item(is_pub : Bool, item : @elab.Quote) -> @elab.Quote {
+  if is_pub {
+    item
+  } else {
+    @graft.quote! {
+      #warnings("-unused_value")
+      $item
+    }
+  }
+}
+
+///|
+fn fn_path_syntax(path : String) -> @elab.Syntax {
+  let trimmed = path.trim().to_owned()
+  @elab.Syntax::from_raw(
+    trimmed,
+    kind=Expr,
+    span=@elab.Span::new(Empty, 0, trimmed.length()),
+  )
+}
+
+///|
+fn is_string_ty(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(String) => true
+    @elab.Ty::Named({ pkg: "", name: "String", }, []) => true
+    _ => false
+  }
+}
+
+///|
+fn extract_param_name(raw : String) -> String {
+  let t = raw.trim().to_owned()
+  let n = t.length()
+  for i in 0..<n {
+    if t.code_unit_at(i).to_int() == 0x3a {
+      return t.clamped_view(start=0, end=i).to_owned().trim().to_owned()
+    }
+  }
+  t
+}
+
+///|
+fn ty_mentions_param(ty : @elab.Ty, param : String) -> Bool {
+  if param.is_empty() {
+    return false
+  }
+  match ty {
+    Skolem(name~, ..) | Param(name) => name == param
+    @elab.Ty::Named(tref, args) =>
+      (tref.pkg.is_empty() && tref.name == param && args.is_empty()) ||
+        args.iter().any(fn(a) { ty_mentions_param(a, param) })
+    Option(inner) => ty_mentions_param(inner, param)
+    Tuple(elems) => elems.iter().any(fn(e) { ty_mentions_param(e, param) })
+    NamedTuple(fields) =>
+      fields.iter().any(fn(pair) { ty_mentions_param(pair.1, param) })
+    Arrow(params~, ret~, err~, ..) => {
+      let in_params = params.iter().any(fn(p) { ty_mentions_param(p, param) })
+      let in_err = match err {
+        RaiseTy(et) => ty_mentions_param(et, param)
+        _ => false
+      }
+      in_params || ty_mentions_param(ret, param) || in_err
+    }
+    Prim(_)
+    | TraitObj(_)
+    | Label(_)
+    | ConstInt(_)
+    | ConstBool(_)
+    | Quant(_)
+    | Meta(_)
+    | Opaque(..)
+    | Error => false
+  }
+}
+
+///|
+fn field_ty_for_ref(
+  fields : Array[(String?, @elab.Ty)],
+  sr : SpanRef,
+) -> @elab.Ty {
+  match sr {
+    Pos(idx) =>
+      if idx >= 0 && idx < fields.length() { fields[idx].1 } else { Error }
+    Named(name) => {
+      for f in fields {
+        if f.0 == Some(name) {
+          return f.1
+        }
+      }
+      Error
+    }
+  }
+}
+
+///|
+fn mark_ty_params(
+  ty : @elab.Ty,
+  params : Array[String],
+  flags : Array[Bool],
+) -> Unit {
+  for i, p in params {
+    if !flags[i] && ty_mentions_param(ty, p) {
+      flags[i] = true
+    }
+  }
+}
+
+///|
+fn collect_template_param_bounds(
+  parts : Array[TemplatePart],
+  fields : Array[(String?, @elab.Ty)],
+  params : Array[String],
+  needs_show : Array[Bool],
+) -> Unit {
+  if params.is_empty() {
+    return
+  }
+  for p in parts {
+    let ty = match p {
+      Literal(_) => continue
+      PosRef(idx) => field_ty_for_ref(fields, Pos(idx))
+      FieldRef(name) => field_ty_for_ref(fields, Named(name))
+    }
+    if !is_string_ty(ty) {
+      mark_ty_params(ty, params, needs_show)
+    }
+  }
+}
+
+///|
+fn target_ty_q(name : String, params : Array[String]) -> @elab.Quote {
+  let nid = raw_id(name)
+  if params.is_empty() {
+    { nodes: [Ident(nid)], }
+  } else {
+    let pids : Array[@elab.Ident] = params.map(raw_id)
+    trim_quote(@graft.quote! { $nid[$*(pids, ", ")] })
+  }
+}
+
+///|
+fn impl_params_q(
+  params : Array[String],
+  needs_diag : Array[Bool],
+  needs_show : Array[Bool],
+  explicit_pkg : String?,
+) -> @elab.Quote {
+  if params.is_empty() {
+    return @elab.Quote::empty()
+  }
+  let diag_sym = briar_sym(explicit_pkg, "Diagnostic")
+  let parts : Array[@elab.Quote] = []
+  for i, p in params {
+    let pid = raw_id(p)
+    if needs_diag[i] && needs_show[i] {
+      parts.push(trim_quote(@graft.quote! { $pid : $diag_sym + Show }))
+    } else if needs_diag[i] {
+      parts.push(trim_quote(@graft.quote! { $pid : $diag_sym }))
+    } else if needs_show[i] {
+      parts.push(trim_quote(@graft.quote! { $pid : Show }))
+    } else {
+      parts.push({ nodes: [Ident(pid)], })
+    }
+  }
+  trim_quote(@graft.quote! { [$*(parts, ", ")] })
+}
+
+///|
+fn EmitCtx::mark_span_ref_used(
+  self : EmitCtx,
+  sr : SpanRef,
+  used : Array[Bool],
+) -> Unit {
+  match sr {
+    Pos(idx) =>
+      if idx >= 0 && idx < used.length() {
+        used[idx] = true
+      }
+    Named(name) =>
+      for i, f in self.fields {
+        if f.0 == Some(name) {
+          used[i] = true
+          break
+        }
+      }
+  }
+}
+
+///|
+fn EmitCtx::mark_template_used(
+  self : EmitCtx,
+  parts : Array[TemplatePart],
+  used : Array[Bool],
+) -> Unit {
+  for p in parts {
+    match p {
+      Literal(_) => ()
+      PosRef(idx) =>
+        if idx >= 0 && idx < used.length() {
+          used[idx] = true
+        }
+      FieldRef(name) =>
+        for i, f in self.fields {
+          if f.0 == Some(name) {
+            used[i] = true
+            break
+          }
+        }
+    }
+  }
+}
+
+///|
+fn EmitCtx::span_ref_binding(self : EmitCtx, sr : SpanRef) -> (
+  String,
+  @elab.Ty,
+) {
+  match sr {
+    Pos(idx) =>
+      if idx >= 0 && idx < self.fields.length() {
+        let f = self.fields[idx]
+        match f.0 {
+          Some(lbl) => (lbl, f.1)
+          None => ("__p\{idx}", f.1)
+        }
+      } else {
+        ("__p\{idx}", Error)
+      }
+    Named(name) => {
+      let mut ty : @elab.Ty = Error
+      for f in self.fields {
+        if f.0 == Some(name) {
+          ty = f.1
+          break
+        }
+      }
+      (name, ty)
+    }
+  }
+}
+
+///|
+fn EmitCtx::part_binding(self : EmitCtx, part : TemplatePart) -> (
+  String,
+  @elab.Ty,
+) {
+  match part {
+    Literal(_) => ("", Error)
+    PosRef(idx) => self.span_ref_binding(Pos(idx))
+    FieldRef(name) => self.span_ref_binding(Named(name))
+  }
+}
+
+///|
+fn EmitCtx::binding_expr_q(self : EmitCtx, bname : String) -> @elab.Quote {
+  let bid = raw_id(bname)
+  if self.use_self {
+    trim_quote(@graft.quote! { self.$bid })
+  } else {
+    { nodes: [Ident(bid)], }
+  }
+}
+
+///|
+fn EmitCtx::variant_pat_q(
+  self : EmitCtx,
+  vname : String,
+  used : Array[Bool],
+) -> @elab.Quote {
+  let vid = raw_id(vname)
+  if self.fields.is_empty() {
+    return { nodes: [Ident(vid)], }
+  }
+  let parts : Array[@elab.Quote] = []
+  for i, f in self.fields {
+    match f.0 {
+      Some(lbl) => {
+        let lid = raw_id(lbl)
+        if used[i] {
+          parts.push(trim_quote(@graft.quote! { $lid~ }))
+        } else {
+          parts.push(trim_quote(@graft.quote! { $lid=_ }))
+        }
+      }
+      None =>
+        if used[i] {
+          parts.push({ nodes: [Ident(raw_id("__p\{i}"))], })
+        } else {
+          parts.push({ nodes: [Tokens("_")], })
+        }
+    }
+  }
+  trim_quote(@graft.quote! { $vid($*(parts, ", ")) })
+}
+
+///|
+fn EmitCtx::template_expr_q(
+  self : EmitCtx,
+  parts : Array[TemplatePart],
+) -> @elab.Quote {
+  if parts.is_empty() {
+    return { nodes: [Lit(@elab.Lit::str(""))], }
+  }
+  if parts.length() == 1 {
+    if parts[0] is Literal(s) {
+      return { nodes: [Lit(@elab.Lit::str(s))], }
+    }
+  }
+  let stmts : Array[@elab.Quote] = [
+    trim_quote(@graft.quote! { let __briar_buf = StringBuilder() }),
+  ]
+  for p in parts {
+    match p {
+      Literal(s) =>
+        if !s.is_empty() {
+          let slit = @elab.Lit::str(s)
+          stmts.push(
+            trim_quote(@graft.quote! { __briar_buf.write_string($slit) }),
+          )
+        }
+      FieldRef(_) | PosRef(_) => {
+        let (bname, ty) = self.part_binding(p)
+        let bexpr = self.binding_expr_q(bname)
+        if is_string_ty(ty) {
+          stmts.push(
+            trim_quote(@graft.quote! { __briar_buf.write_string($bexpr) }),
+          )
+        } else {
+          stmts.push(
+            trim_quote(@graft.quote! { Show::output($bexpr, __briar_buf) }),
+          )
+        }
+      }
+    }
+  }
+  stmts.push(trim_quote(@graft.quote! { __briar_buf.to_string() }))
+  trim_quote(@graft.quote! { { $*(stmts, "; ") } })
+}
+
+///|
+fn EmitCtx::template_logger_stmts(
+  self : EmitCtx,
+  parts : Array[TemplatePart],
+  out : Array[@elab.Quote],
+) -> Unit {
+  for p in parts {
+    match p {
+      Literal(s) =>
+        if !s.is_empty() {
+          let slit = @elab.Lit::str(s)
+          out.push(
+            trim_quote(@graft.quote! { __briar_out.write_string($slit) }),
+          )
+        }
+      FieldRef(_) | PosRef(_) => {
+        let (bname, ty) = self.part_binding(p)
+        let bexpr = self.binding_expr_q(bname)
+        if is_string_ty(ty) {
+          out.push(
+            trim_quote(@graft.quote! { __briar_out.write_string($bexpr) }),
+          )
+        } else {
+          out.push(
+            trim_quote(@graft.quote! { Show::output($bexpr, __briar_out) }),
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+fn span_wrapped_q(span_fn : String?, inner : @elab.Quote) -> @elab.Quote {
+  match span_fn {
+    Some(f) => {
+      let f_stx = fn_path_syntax(f)
+      trim_quote(@graft.quote! { $f_stx($inner) })
+    }
+    None => inner
+  }
+}
+
+///|
+fn EmitCtx::label_push_q(self : EmitCtx, ls : LabelSpec) -> @elab.Quote {
+  let (bname, _) = self.span_ref_binding(ls.span_ref)
+  let bexpr = self.binding_expr_q(bname)
+  let msg_q = self.template_expr_q(ls.message)
+  let method_id = raw_id(
+    if ls.primary { "push_label" } else { "push_secondary" },
+  )
+  if ls.opt {
+    let sp_expr = span_wrapped_q(
+      ls.span_fn,
+      { nodes: [Ident(raw_id("__briar_sp"))], },
+    )
+    trim_quote(
+      @graft.quote! {
+         match $bexpr {
+          Some(__briar_sp) => __briar_rep.$method_id($sp_expr, $msg_q)
+          None => ()
+        }
+      },
+    )
+  } else {
+    let sp_expr = span_wrapped_q(ls.span_fn, bexpr)
+    trim_quote(@graft.quote! { __briar_rep.$method_id($sp_expr, $msg_q) })
+  }
+}
+
+///|
+fn EmitCtx::suggest_push_q(self : EmitCtx, ss : SuggestSpec) -> @elab.Quote {
+  let (bname, _) = self.span_ref_binding(ss.span_ref)
+  let bexpr = self.binding_expr_q(bname)
+  let repl_q = self.template_expr_q(ss.replacement)
+  let msg_q = self.template_expr_q(ss.message)
+  let app_sym = briar_sym(self.explicit_pkg, "Applicability")
+  let app_ctor = raw_id(ss.applicability)
+  if ss.opt {
+    let sp_expr = span_wrapped_q(
+      ss.span_fn,
+      { nodes: [Ident(raw_id("__briar_sp"))], },
+    )
+    trim_quote(
+      @graft.quote! {
+         match $bexpr {
+          Some(__briar_sp) => __briar_rep.push_suggestion($sp_expr, $repl_q, $msg_q, applicability=$app_sym::$app_ctor)
+          None => ()
+        }
+      },
+    )
+  } else {
+    let sp_expr = span_wrapped_q(ss.span_fn, bexpr)
+    trim_quote(
+      @graft.quote! { __briar_rep.push_suggestion($sp_expr, $repl_q, $msg_q, applicability=$app_sym::$app_ctor) },
+    )
+  }
+}
+
+///|
+fn emit_enum_diagnostic(
+  name : String,
+  is_pub : Bool,
+  type_params : Array[String],
+  variants : Array[@elab.VariantView],
+  specs : Array[VariantSpec],
+  opts : DiagOptions,
+) -> @elab.Quote {
+  let params = type_params.map(extract_param_name)
+  let diag_needs_diag = params.map(fn(_) { false })
+  let diag_needs_show = params.map(fn(_) { false })
+  let show_needs_diag = params.map(fn(_) { false })
+  let show_needs_show = params.map(fn(_) { false })
+  let mut has_custom = false
+  for i, spec in specs {
+    let fields : Array[(String?, @elab.Ty)] = variants[i].fields.map(
+      fn(f) { (f.label, f.ty) },
+    )
+    match spec.kind {
+      Report(msg~, ..) => {
+        collect_template_param_bounds(msg, fields, params, diag_needs_show)
+        collect_template_param_bounds(msg, fields, params, show_needs_show)
+        for ls in spec.labels {
+          collect_template_param_bounds(
+            ls.message,
+            fields,
+            params,
+            diag_needs_show,
+          )
+        }
+        for n in spec.notes {
+          collect_template_param_bounds(n, fields, params, diag_needs_show)
+        }
+        for h in spec.helps {
+          collect_template_param_bounds(h, fields, params, diag_needs_show)
+        }
+        for ss in spec.suggests {
+          collect_template_param_bounds(
+            ss.replacement,
+            fields,
+            params,
+            diag_needs_show,
+          )
+          collect_template_param_bounds(
+            ss.message,
+            fields,
+            params,
+            diag_needs_show,
+          )
+        }
+      }
+      TransparentDefault => {
+        let ty = field_ty_for_ref(fields, Pos(0))
+        mark_ty_params(ty, params, diag_needs_diag)
+        mark_ty_params(ty, params, show_needs_show)
+      }
+      TransparentField(sr) => {
+        let ty = field_ty_for_ref(fields, sr)
+        mark_ty_params(ty, params, diag_needs_diag)
+        mark_ty_params(ty, params, show_needs_show)
+      }
+      Custom(_) => has_custom = true
+    }
+  }
+  if has_custom {
+    for i in 0..<params.length() {
+      if diag_needs_diag[i] {
+        show_needs_diag[i] = true
+      }
+      if diag_needs_show[i] {
+        show_needs_show[i] = true
+      }
+    }
+  }
+
+  let name_id = raw_id(name)
+  let vis = vis_q(is_pub)
+  let diag_sym = briar_sym(opts.explicit_pkg, "Diagnostic")
+  let rep_sym = briar_sym(opts.explicit_pkg, "Report")
+  let target_ty = target_ty_q(name, params)
+  let diag_params = impl_params_q(
+    params,
+    diag_needs_diag,
+    diag_needs_show,
+    opts.explicit_pkg,
+  )
+
+  let diag_arms : Array[@elab.Quote] = []
+  for i, spec in specs {
+    let fields : Array[(String?, @elab.Ty)] = variants[i].fields.map(
+      fn(f) { (f.label, f.ty) },
+    )
+    let ec : EmitCtx = {
+      fields,
+      use_self: false,
+      explicit_pkg: opts.explicit_pkg,
+    }
+    let used : Array[Bool] = fields.map(fn(_) { false })
+    match spec.kind {
+      Report(msg~, ..) => {
+        ec.mark_template_used(msg, used)
+        for ls in spec.labels {
+          ec.mark_span_ref_used(ls.span_ref, used)
+          ec.mark_template_used(ls.message, used)
+        }
+        for n in spec.notes {
+          ec.mark_template_used(n, used)
+        }
+        for h in spec.helps {
+          ec.mark_template_used(h, used)
+        }
+        for ss in spec.suggests {
+          ec.mark_span_ref_used(ss.span_ref, used)
+          ec.mark_template_used(ss.replacement, used)
+          ec.mark_template_used(ss.message, used)
+        }
+      }
+      TransparentDefault => ec.mark_span_ref_used(Pos(0), used)
+      TransparentField(sr) => ec.mark_span_ref_used(sr, used)
+      Custom(_) =>
+        for fi in 0..<fields.length() {
+          used[fi] = true
+        }
+    }
+    let pat = ec.variant_pat_q(spec.name, used)
+    match spec.kind {
+      Report(severity~, code~, msg~) => {
+        let sev_id = raw_id(severity)
+        let code_lit = @elab.Lit::str(code)
+        let msg_q = ec.template_expr_q(msg)
+        let body_stmts : Array[@elab.Quote] = [
+          trim_quote(
+            @graft.quote! { let __briar_rep = $rep_sym::$sev_id($code_lit, $msg_q) },
+          ),
+        ]
+        for ls in spec.labels {
+          body_stmts.push(ec.label_push_q(ls))
+        }
+        for n in spec.notes {
+          let nq = ec.template_expr_q(n)
+          body_stmts.push(
+            trim_quote(@graft.quote! { __briar_rep.push_note($nq) }),
+          )
+        }
+        for h in spec.helps {
+          let hq = ec.template_expr_q(h)
+          body_stmts.push(
+            trim_quote(@graft.quote! { __briar_rep.push_help($hq) }),
+          )
+        }
+        for ss in spec.suggests {
+          body_stmts.push(ec.suggest_push_q(ss))
+        }
+        body_stmts.push(trim_quote(@graft.quote! { __briar_rep }))
+        diag_arms.push(
+          trim_quote(
+            @graft.quote! {
+              $pat => {
+                   $*(body_stmts, "\n      ")
+                 }
+            },
+          ),
+        )
+      }
+      TransparentDefault => {
+        let (bname, _) = ec.span_ref_binding(Pos(0))
+        let bid = raw_id(bname)
+        diag_arms.push(
+          trim_quote(@graft.quote! { $pat => $diag_sym::to_report($bid) }),
+        )
+      }
+      TransparentField(sr) => {
+        let (bname, _) = ec.span_ref_binding(sr)
+        let bid = raw_id(bname)
+        diag_arms.push(
+          trim_quote(@graft.quote! { $pat => $diag_sym::to_report($bid) }),
+        )
+      }
+      Custom(fn_name) => {
+        let f_stx = fn_path_syntax(fn_name)
+        let cargs : Array[@elab.Ident] = []
+        for fi, f in fields {
+          match f.0 {
+            Some(lbl) => cargs.push(raw_id(lbl))
+            None => cargs.push(raw_id("__p\{fi}"))
+          }
+        }
+        diag_arms.push(
+          trim_quote(@graft.quote! { $pat => $f_stx($*(cargs, ", ")) }),
+        )
+      }
+    }
+  }
+
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      $(vis)impl$diag_params $diag_sym for $target_ty with fn to_report(self) -> $rep_sym {
+        match self {
+          $*(diag_arms, "\n    ")
+        }
+      }
+    },
+    priv_warn_item(
+      is_pub,
+      @graft.quote! { $(vis)extend $name_id with $diag_sym::{to_report} },
+    ),
+  ]
+
+  if opts.show {
+    let show_params = impl_params_q(
+      params,
+      show_needs_diag,
+      show_needs_show,
+      opts.explicit_pkg,
+    )
+    let show_arms : Array[@elab.Quote] = []
+    for i, spec in specs {
+      let fields : Array[(String?, @elab.Ty)] = variants[i].fields.map(
+        fn(f) { (f.label, f.ty) },
+      )
+      let ec : EmitCtx = {
+        fields,
+        use_self: false,
+        explicit_pkg: opts.explicit_pkg,
+      }
+      let used : Array[Bool] = fields.map(fn(_) { false })
+      match spec.kind {
+        Report(msg~, ..) => ec.mark_template_used(msg, used)
+        TransparentDefault => ec.mark_span_ref_used(Pos(0), used)
+        TransparentField(sr) => ec.mark_span_ref_used(sr, used)
+        Custom(_) => ()
+      }
+      let pat = ec.variant_pat_q(spec.name, used)
+      match spec.kind {
+        Report(code~, msg~, ..) => {
+          let log_stmts : Array[@elab.Quote] = []
+          if !code.is_empty() {
+            let clit = @elab.Lit::str("[\{code}] ")
+            log_stmts.push(
+              trim_quote(@graft.quote! { __briar_out.write_string($clit) }),
+            )
+          }
+          ec.template_logger_stmts(msg, log_stmts)
+          if log_stmts.is_empty() {
+            show_arms.push(trim_quote(@graft.quote! { $pat => () }))
+          } else {
+            show_arms.push(
+              trim_quote(
+                @graft.quote! {
+                  $pat => {
+                       $*(log_stmts, "\n      ")
+                     }
+                },
+              ),
+            )
+          }
+        }
+        TransparentDefault => {
+          let (bname, _) = ec.span_ref_binding(Pos(0))
+          let bid = raw_id(bname)
+          show_arms.push(
+            trim_quote(
+              @graft.quote! { $pat => Show::output($bid, __briar_out) },
+            ),
+          )
+        }
+        TransparentField(sr) => {
+          let (bname, _) = ec.span_ref_binding(sr)
+          let bid = raw_id(bname)
+          show_arms.push(
+            trim_quote(
+              @graft.quote! { $pat => Show::output($bid, __briar_out) },
+            ),
+          )
+        }
+        Custom(_) =>
+          show_arms.push(
+            trim_quote(
+              @graft.quote! {
+                $pat => {
+                     let __briar_rep = $diag_sym::to_report(self)
+                     if !__briar_rep.code.is_empty() {
+                       __briar_out.write_char('[')
+                       __briar_out.write_string(__briar_rep.code)
+                       __briar_out.write_string("] ")
+                     }
+                     __briar_out.write_string(__briar_rep.message)
+                   }
+              },
+            ),
+          )
+      }
+    }
+    items.push(
+      @graft.quote! {
+        $(vis)impl$show_params Show for $target_ty with fn output(self, __briar_out) {
+          match self {
+            $*(show_arms, "\n    ")
+          }
+        }
+      },
+    )
+    items.push(
+      priv_warn_item(
+        is_pub,
+        @graft.quote! { $(vis)extend $name_id with Show::{output, to_string} },
+      ),
+    )
+  }
+  @elab.Quote::items(items)
+}
+
+///|
+fn expand_struct_diagnostic(
+  sv : @elab.StructView,
+  macro_alias : String,
+  opts : DiagOptions,
+  parsed : @schema.ParsedAttr,
+  fallback_span : @elab.Span,
+) -> @elab.Quote raise @elab.ElabFail {
+  let name = sv.name
+  let is_pub = sv.vis.is_pub()
+  let owner_desc = "struct '\{name}'"
+  let fields : Array[(String?, @elab.Ty)] = sv.fields.map(
+    fn(f) { (Some(f.name), f.ty) },
+  )
+  let ft : FieldTable = { fields, owner: owner_desc, }
+  let params = sv.type_params.map(extract_param_name)
+  let empty_flags = params.map(fn(_) { false })
+
+  if opts.custom is Some(custom_fn) {
+    for sf in sv.fields {
+      let fattrs = filter_briar_attrs(sf.attrs, macro_alias)
+      if !fattrs.is_empty() {
+        raise fail_diag(
+          "briar: #@briar.diagnostic(custom=...) on \{owner_desc} cannot be combined with field attributes on '\{name}.\{sf.name}'",
+          fattrs[0].span,
+        )
+      }
+    }
+    let name_id = raw_id(name)
+    let vis = vis_q(is_pub)
+    let diag_sym = briar_sym(opts.explicit_pkg, "Diagnostic")
+    let rep_sym = briar_sym(opts.explicit_pkg, "Report")
+    let target_ty = target_ty_q(name, params)
+    let empty_impl_params = impl_params_q(
+      params,
+      empty_flags,
+      empty_flags,
+      opts.explicit_pkg,
+    )
+    let custom_stx = fn_path_syntax(custom_fn)
+    let items : Array[@elab.Quote] = [
+      @graft.quote! {
+        $(vis)impl$empty_impl_params $diag_sym for $target_ty with fn to_report(self) -> $rep_sym {
+          $custom_stx(self)
+        }
+      },
+      priv_warn_item(
+        is_pub,
+        @graft.quote! { $(vis)extend $name_id with $diag_sym::{to_report} },
+      ),
+    ]
+    if opts.show {
+      items.push(
+        @graft.quote! {
+          $(vis)impl$empty_impl_params Show for $target_ty with fn output(self, __briar_out) {
+            let __briar_rep = $diag_sym::to_report(self)
+            if !__briar_rep.code.is_empty() {
+              __briar_out.write_char('[')
+              __briar_out.write_string(__briar_rep.code)
+              __briar_out.write_string("] ")
+            }
+            __briar_out.write_string(__briar_rep.message)
+          }
+        },
+      )
+      items.push(
+        priv_warn_item(
+          is_pub,
+          @graft.quote! { $(vis)extend $name_id with Show::{output, to_string} },
+        ),
+      )
+    }
+    return @elab.Quote::items(items)
+  }
+
+  let msg_str = match opts.msg {
+    Some(m) => m
+    None =>
+      raise fail_diag(
+        "briar: #@briar.diagnostic on \{owner_desc} requires msg=\"...\" (or custom=\"fn_name\")",
+        fallback_span,
+      )
+  }
+  let msg_parts = match ft.parse_template(msg_str) {
+    Ok(p) => p
+    Err(e) => {
+      let sp = parsed.value_span("msg").unwrap_or(fallback_span)
+      raise fail_diag(e, sp)
+    }
+  }
+  let labels : Array[LabelSpec] = []
+  let suggests : Array[SuggestSpec] = []
+  for sf in sv.fields {
+    let fdesc = "field '\{name}.\{sf.name}'"
+    let field_ft : FieldTable = { fields, owner: fdesc, }
+    for attr in filter_briar_attrs(sf.attrs, macro_alias) {
+      match attr.name {
+        "label" =>
+          match field_ft.parse_label_attr(
+            "label",
+            true,
+            attr.args,
+            Some(Named(sf.name)),
+            opts.span_fn,
+          ) {
+            Ok(ls) => labels.push(ls)
+            Err(e) => raise fail_diag(e, attr.span)
+          }
+        "secondary" =>
+          match field_ft.parse_label_attr(
+            "secondary",
+            false,
+            attr.args,
+            Some(Named(sf.name)),
+            opts.span_fn,
+          ) {
+            Ok(ls) => labels.push(ls)
+            Err(e) => raise fail_diag(e, attr.span)
+          }
+        "suggest" =>
+          match field_ft.parse_suggest_attr(
+            attr.args,
+            Some(Named(sf.name)),
+            opts.span_fn,
+          ) {
+            Ok(ss) => suggests.push(ss)
+            Err(e) => raise fail_diag(e, attr.span)
+          }
+        other =>
+          raise fail_diag(
+            "briar: unknown field attribute '#@briar.\{other}' on \{fdesc} (supported: label, secondary, suggest)",
+            attr.span,
+          )
+      }
+    }
+  }
+  let note_spans = parsed.value_spans("note")
+  let note_parts : Array[Array[TemplatePart]] = []
+  for ni, n in opts.notes {
+    match ft.parse_template(n) {
+      Ok(p) => note_parts.push(p)
+      Err(e) => {
+        let sp = if ni < note_spans.length() {
+          note_spans[ni]
+        } else {
+          fallback_span
+        }
+        raise fail_diag(e, sp)
+      }
+    }
+  }
+  let help_spans = parsed.value_spans("help")
+  let help_parts : Array[Array[TemplatePart]] = []
+  for hi, h in opts.helps {
+    match ft.parse_template(h) {
+      Ok(p) => help_parts.push(p)
+      Err(e) => {
+        let sp = if hi < help_spans.length() {
+          help_spans[hi]
+        } else {
+          fallback_span
+        }
+        raise fail_diag(e, sp)
+      }
+    }
+  }
+
+  let diag_needs_show = params.map(fn(_) { false })
+  let show_needs_show = params.map(fn(_) { false })
+  collect_template_param_bounds(msg_parts, fields, params, diag_needs_show)
+  collect_template_param_bounds(msg_parts, fields, params, show_needs_show)
+  for ls in labels {
+    collect_template_param_bounds(ls.message, fields, params, diag_needs_show)
+  }
+  for np in note_parts {
+    collect_template_param_bounds(np, fields, params, diag_needs_show)
+  }
+  for hp in help_parts {
+    collect_template_param_bounds(hp, fields, params, diag_needs_show)
+  }
+  for ss in suggests {
+    collect_template_param_bounds(
+      ss.replacement,
+      fields,
+      params,
+      diag_needs_show,
+    )
+    collect_template_param_bounds(ss.message, fields, params, diag_needs_show)
+  }
+
+  let ec : EmitCtx = {
+    fields,
+    use_self: true,
+    explicit_pkg: opts.explicit_pkg,
+  }
+  let code_str = opts.code.unwrap_or("")
+  let sev_str = opts.severity.unwrap_or("error")
+
+  let name_id = raw_id(name)
+  let vis = vis_q(is_pub)
+  let diag_sym = briar_sym(opts.explicit_pkg, "Diagnostic")
+  let rep_sym = briar_sym(opts.explicit_pkg, "Report")
+  let target_ty = target_ty_q(name, params)
+  let diag_params = impl_params_q(
+    params,
+    empty_flags,
+    diag_needs_show,
+    opts.explicit_pkg,
+  )
+  let sev_id = raw_id(sev_str)
+  let code_lit = @elab.Lit::str(code_str)
+  let msg_q = ec.template_expr_q(msg_parts)
+  let body_stmts : Array[@elab.Quote] = [
+    trim_quote(
+      @graft.quote! { let __briar_rep = $rep_sym::$sev_id($code_lit, $msg_q) },
+    ),
+  ]
+  for ls in labels {
+    body_stmts.push(ec.label_push_q(ls))
+  }
+  for np in note_parts {
+    let nq = ec.template_expr_q(np)
+    body_stmts.push(trim_quote(@graft.quote! { __briar_rep.push_note($nq) }))
+  }
+  for hp in help_parts {
+    let hq = ec.template_expr_q(hp)
+    body_stmts.push(trim_quote(@graft.quote! { __briar_rep.push_help($hq) }))
+  }
+  for ss in suggests {
+    body_stmts.push(ec.suggest_push_q(ss))
+  }
+  body_stmts.push(trim_quote(@graft.quote! { __briar_rep }))
+
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      $(vis)impl$diag_params $diag_sym for $target_ty with fn to_report(self) -> $rep_sym {
+        $*(body_stmts, "\n  ")
+      }
+    },
+    priv_warn_item(
+      is_pub,
+      @graft.quote! { $(vis)extend $name_id with $diag_sym::{to_report} },
+    ),
+  ]
+
+  if opts.show {
+    let show_params = impl_params_q(
+      params,
+      empty_flags,
+      show_needs_show,
+      opts.explicit_pkg,
+    )
+    let log_stmts : Array[@elab.Quote] = []
+    if !code_str.is_empty() {
+      let clit = @elab.Lit::str("[\{code_str}] ")
+      log_stmts.push(
+        trim_quote(@graft.quote! { __briar_out.write_string($clit) }),
+      )
+    }
+    ec.template_logger_stmts(msg_parts, log_stmts)
+    if log_stmts.is_empty() {
+      log_stmts.push({ nodes: [Tokens("()")], })
+    }
+    items.push(
+      @graft.quote! {
+        $(vis)impl$show_params Show for $target_ty with fn output(self, __briar_out) {
+          $*(log_stmts, "\n  ")
+        }
+      },
+    )
+    items.push(
+      priv_warn_item(
+        is_pub,
+        @graft.quote! { $(vis)extend $name_id with Show::{output, to_string} },
+      ),
+    )
+  }
+  @elab.Quote::items(items)
+}
+
+///|
+fn check_braced_enum_top_opts(
+  name : String,
+  opts : DiagOptions,
+  parsed : @schema.ParsedAttr,
+  fallback_span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  let bad : (String, @elab.Span?)? = if opts.code is Some(_) {
+    Some(("code", parsed.value_span("code")))
+  } else if opts.msg is Some(_) {
+    Some(("msg", parsed.value_span("msg")))
+  } else if !opts.notes.is_empty() {
+    let spans = parsed.value_spans("note")
+    let sp = if !spans.is_empty() { Some(spans[0]) } else { None }
+    Some(("note", sp))
+  } else if !opts.helps.is_empty() {
+    let spans = parsed.value_spans("help")
+    let sp = if !spans.is_empty() { Some(spans[0]) } else { None }
+    Some(("help", sp))
+  } else if opts.custom is Some(_) {
+    Some(("custom", parsed.value_span("custom")))
+  } else {
+    None
+  }
+  match bad {
+    Some((opt_name, span_opt)) =>
+      raise fail_diag(
+        "briar: top-level option '\{opt_name}' on #@briar.diagnostic is not supported on braced enum/suberror '\{name}' (attach variant-level #@briar.* attributes instead)",
+        span_opt.unwrap_or(fallback_span),
+      )
+    None => ()
+  }
+}
+
+///|
+/// Declaratively derives `@briar.Diagnostic` (and optionally `Show`) for a
+/// `suberror`, `enum`, or record `struct` declaration.
+#graft.decl_elab("diagnostic", helpers=["error", "warning", "report", "label", "secondary", "note", "help", "suggest", "transparent", "custom"])
+pub fn elab_diagnostic(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (macro_alias, target, args, span) = match site {
+    Attr(macro_alias~, target~, args~, span~, ..) =>
+      (macro_alias, target, args, span)
+    _ =>
+      raise fail_diag(
+        "briar: #@briar.diagnostic must be attached to a suberror, enum, or struct declaration",
+        @elab.Span::empty(),
+      )
+  }
+  let (opts, parsed) = parse_diag_options(args, span)
+  match target {
+    Enum(ev) => {
+      if ev.variants.is_empty() {
+        raise fail_diag(
+          "briar: #@briar.diagnostic on '\{ev.name}' requires at least one variant",
+          span,
+        )
+      }
+      let specs : Array[VariantSpec] = []
+      let is_single_unbraced = ev.is_error &&
+        ev.variants.length() == 1 &&
+        ev.variants[0].name == ev.name &&
+        filter_briar_attrs(ev.variants[0].attrs, macro_alias).is_empty()
+      if is_single_unbraced {
+        let v = ev.variants[0]
+        let owner_desc = "suberror '\{ev.name}'"
+        let vfields : Array[(String?, @elab.Ty)] = v.fields.map(
+          fn(f) { (f.label, f.ty) },
+        )
+        let ft : FieldTable = { fields: vfields, owner: owner_desc, }
+        let sp : VariantSpec = match opts.custom {
+          Some(fn_name) =>
+            {
+              name: v.name,
+              kind: Custom(fn_name),
+              labels: [],
+              notes: [],
+              helps: [],
+              suggests: [],
+            }
+          None =>
+            match opts.msg {
+              Some(msg_str) => {
+                let msg_parts = match ft.parse_template(msg_str) {
+                  Ok(p) => p
+                  Err(e) =>
+                    raise fail_diag(e, parsed.value_span("msg").unwrap_or(span))
+                }
+                let note_spans = parsed.value_spans("note")
+                let note_parts : Array[Array[TemplatePart]] = []
+                for ni, n in opts.notes {
+                  match ft.parse_template(n) {
+                    Ok(p) => note_parts.push(p)
+                    Err(e) => {
+                      let spn = if ni < note_spans.length() {
+                        note_spans[ni]
+                      } else {
+                        span
+                      }
+                      raise fail_diag(e, spn)
+                    }
+                  }
+                }
+                let help_spans = parsed.value_spans("help")
+                let help_parts : Array[Array[TemplatePart]] = []
+                for hi, h in opts.helps {
+                  match ft.parse_template(h) {
+                    Ok(p) => help_parts.push(p)
+                    Err(e) => {
+                      let spn = if hi < help_spans.length() {
+                        help_spans[hi]
+                      } else {
+                        span
+                      }
+                      raise fail_diag(e, spn)
+                    }
+                  }
+                }
+                {
+                  name: v.name,
+                  kind: Report(
+                    severity=opts.severity.unwrap_or("error"),
+                    code=opts.code.unwrap_or(""),
+                    msg=msg_parts,
+                  ),
+                  labels: [],
+                  notes: note_parts,
+                  helps: help_parts,
+                  suggests: [],
+                }
+              }
+              None =>
+                raise fail_diag(
+                  "briar: #@briar.diagnostic on single-payload \{owner_desc} requires msg=\"...\" (or custom=\"fn_name\")",
+                  span,
+                )
+            }
+        }
+        specs.push(sp)
+      } else {
+        check_braced_enum_top_opts(ev.name, opts, parsed, span)
+        for v in ev.variants {
+          specs.push(parse_variant_spec(v, macro_alias, opts, ev.name, span))
+        }
+      }
+      let quote = emit_enum_diagnostic(
+        ev.name,
+        ev.vis.is_pub(),
+        ev.type_params,
+        ev.variants,
+        specs,
+        opts,
+      )
+      parsed.record_ide(ctx, target~)
+      let detail = "diagnostic(\{ev.name}, \{specs.length()} variant(s), show=\{opts.show})"
+      @elab.DeclOut::items(quote, detail~)
+    }
+    Struct(sv) => {
+      if sv.fields.is_empty() {
+        raise fail_diag(
+          "briar: #@briar.diagnostic on struct '\{sv.name}' requires at least one field",
+          span,
+        )
+      }
+      let quote = expand_struct_diagnostic(sv, macro_alias, opts, parsed, span)
+      parsed.record_ide(ctx, target~)
+      let detail = "diagnostic(\{sv.name}, struct, \{sv.fields.length()} field(s), show=\{opts.show})"
+      @elab.DeclOut::items(quote, detail~)
+    }
+    other =>
+      raise fail_diag(
+        "briar: #@briar.diagnostic requires a concrete suberror, enum, or struct declaration (got '\{other.name()}')",
+        span,
+      )
+  }
+}
+
+///|
+/// Cursor-time LSP completions, hovers, and semantic tokens for `#@briar.diagnostic(...)`.
+#graft.ide_elab("diagnostic")
+pub fn ide_diagnostic(
+  ctx : @elab.IdeCtx,
+  site : @elab.IdeSite,
+) -> @elab.IdeOut {
+  diagnostic_schema().ide(ctx, site)
+}

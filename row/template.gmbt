@@ -1,0 +1,222 @@
+///|
+type InsertFmtField[Key : Label, V, Acc : NamedTuple] = match Acc {
+  #() => #(Key : V)
+  #(K2 : V2, ..Rest) => match LabelEq[Key, K2] {
+    true => #(K2 : V2, ..Rest)
+    false => #(K2 : V2, ..InsertFmtField[Key, V, Rest])
+  }
+}
+
+///|
+type InsertTypedFmtField[Key : Label, Spec : Label, Acc : NamedTuple] = match Spec {
+  "s" => InsertFmtField[Key, String, Acc]
+  "d" => InsertFmtField[Key, Int, Acc]
+  "l" => InsertFmtField[Key, Int64, Acc]
+  "b" => InsertFmtField[Key, Bool, Acc]
+  "f" => InsertFmtField[Key, Double, Acc]
+  Other => CompileError["unknown format specifier ':", Other, "' for placeholder ", Key, " (expected s, d, l, b, or f)"]
+}
+
+///|
+type ParseFmtPlaceholder[Spec : Label, Acc : NamedTuple] = match Spec {
+  "" => CompileError["empty placeholder '{}' in diagnostic template; expected {name} or {name:spec}"]
+  _ => match LabelSplitOnce[Spec, "{"] {
+    (_, _) => CompileError["unexpected '{' inside placeholder: ", Spec]
+    () => match LabelSplitOnce[Spec, ":"] {
+      () => InsertFmtField[Spec, String, Acc]
+      ("", _) => CompileError["missing placeholder name before ':' in: ", Spec]
+      (Key : Label, TySpec : Label) => InsertTypedFmtField[Key, TySpec, Acc]
+    }
+  }
+}
+
+///|
+type FormatRowAcc[Fmt : Label, Acc : NamedTuple] = match LabelSplitOnce[Fmt, "{"] {
+  () => match LabelSplitOnce[Fmt, "}"] {
+    () => Acc
+    (_, _) => CompileError["unmatched '}' in diagnostic template: ", Fmt]
+  }
+  (Before : Label, AfterOpen : Label) => match LabelSplitOnce[Before, "}"] {
+    (_, _) => CompileError["unmatched '}' in diagnostic template: ", Before]
+    () => match LabelSplitOnce[AfterOpen, "}"] {
+      () => CompileError["unclosed '{' in diagnostic template: ", AfterOpen]
+      (Spec : Label, Rest : Label) => match ParseFmtPlaceholder[Spec, Acc] {
+        NextAcc : NamedTuple => FormatRowAcc[Rest, NextAcc]
+      }
+    }
+  }
+}
+
+///|
+/// Computes the `NamedTuple` row type required by format string `Fmt`.
+pub type FormatRow[Fmt : Label] = FormatRowAcc[Fmt, #()]
+
+///|
+#doc(hidden)
+#graft.monomorph
+fn[Spec : Label, R : NamedTuple] write_fmt_placeholder(
+  buf : StringBuilder,
+  row : R,
+) -> Unit {
+  #inline match LabelSplitOnce[Spec, ":"] {
+    () => {
+      let val : String = @tuple.field_get[R, Spec](row)
+      buf.write_string(val)
+    }
+    (Key : Label, TySpec : Label) =>
+      #inline match TySpec {
+        "s" => {
+          let val : String = @tuple.field_get[R, Key](row)
+          buf.write_string(val)
+        }
+        "d" => {
+          let val : Int = @tuple.field_get[R, Key](row)
+          buf.write_string(val.to_string())
+        }
+        "l" => {
+          let val : Int64 = @tuple.field_get[R, Key](row)
+          buf.write_string(val.to_string())
+        }
+        "b" => {
+          let val : Bool = @tuple.field_get[R, Key](row)
+          buf.write_string(val.to_string())
+        }
+        "f" => {
+          let val : Double = @tuple.field_get[R, Key](row)
+          buf.write_string(val.to_string())
+        }
+        _ =>
+          @graft.compile_error!(
+            "briar/row: unsupported format specifier (expected s, d, l, b, or f)",
+          )
+      }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+fn[Fmt : Label, R : NamedTuple] write_fmt_row(
+  buf : StringBuilder,
+  row : R,
+) -> Unit {
+  #inline match LabelSplitOnce[Fmt, "{"] {
+    () => {
+      let _ = row
+      buf.write_string(@tuple.label_name[Fmt]())
+    }
+    (Before : Label, AfterOpen : Label) =>
+      #inline match LabelSplitOnce[AfterOpen, "}"] {
+        () => @graft.compile_error!("briar/row: unclosed '{' in template")
+        (Spec : Label, Rest : Label) => {
+          buf.write_string(@tuple.label_name[Before]())
+          write_fmt_placeholder[Spec, R](buf, row)
+          write_fmt_row[Rest, R](buf, row)
+        }
+      }
+  }
+}
+
+///|
+/// Extracts the diagnostic code prefix from a typed diagnostic template
+/// `"CODE: message {field} ..."` at compile time via `LabelSplitOnce`.
+pub type DiagCode[Spec : Label] = match LabelSplitOnce[Spec, ": "] {
+  () => CompileError["briar/row: diagnostic template must start with 'CODE: ', got: ", Spec]
+  (
+    "",
+    _,
+  ) => CompileError["briar/row: diagnostic template has empty code before ': ': ", Spec]
+  (Code : Label, _) => Code
+}
+
+///|
+/// Extracts the message format template following `"CODE: "` at compile time
+/// via `LabelSplitOnce`.
+pub type DiagMessageTemplate[Spec : Label] = match LabelSplitOnce[Spec, ": "] {
+  () => CompileError["briar/row: diagnostic template must start with 'CODE: ', got: ", Spec]
+  (
+    "",
+    _,
+  ) => CompileError["briar/row: diagnostic template has empty code before ': ': ", Spec]
+  (_, Msg : Label) => Msg
+}
+
+///|
+/// Computes the exact `NamedTuple` row type required to instantiate typed
+/// diagnostic template `Spec` (`"CODE: message {k} {n:d}"`).
+pub type DiagRow[Spec : Label] = FormatRow[DiagMessageTemplate[Spec]]
+
+///|
+#doc(hidden)
+pub fn make_report(
+  severity : @briar.Severity,
+  code : String,
+  message : String,
+) -> @briar.Report {
+  match severity {
+    Error => @briar.Report::error(code, message)
+    Warning => @briar.Report::warning(code, message)
+    Note => @briar.Report::note(code, message)
+    Help => @briar.Report::help(code, message)
+  }
+}
+
+///|
+/// Builds a `@briar.Report` from compile-time typed diagnostic template `Spec`
+/// (`"CODE: message {k} {n:d}"`) and a strictly matching `NamedTuple` row.
+#graft.monomorph
+pub fn[Spec : Label] report_from_row(
+  severity : @briar.Severity,
+  row : DiagRow[Spec],
+) -> @briar.Report {
+  #inline match LabelSplitOnce[Spec, ": "] {
+    () =>
+      @graft.compile_error!(
+        "briar/row: diagnostic template must start with 'CODE: '",
+      )
+    ("", _) =>
+      @graft.compile_error!(
+        "briar/row: diagnostic template has empty code before ': '",
+      )
+    (Code : Label, Msg : Label) => {
+      let code = @tuple.label_name[Code]()
+      let buf = StringBuilder()
+      write_fmt_row[Msg, FormatRow[Msg]](buf, row)
+      make_report(severity, code, buf.to_string())
+    }
+  }
+}
+
+///|
+/// Builds a `@briar.Report` from compile-time typed diagnostic template `Spec`
+/// by projecting only referenced fields out of an accessible `pub(all) struct`
+/// `data` via `FromStruct[T]`.
+#graft.monomorph
+pub fn[Spec : Label, T] report_from_struct(
+  severity : @briar.Severity,
+  data : T,
+) -> @briar.Report {
+  #inline match LabelSplitOnce[Spec, ": "] {
+    () =>
+      @graft.compile_error!(
+        "briar/row: diagnostic template must start with 'CODE: '",
+      )
+    ("", _) =>
+      @graft.compile_error!(
+        "briar/row: diagnostic template has empty code before ': '",
+      )
+    (Code : Label, Msg : Label) =>
+      #inline match FromStruct[T] {
+        R : NamedTuple => {
+          let code = @tuple.label_name[Code]()
+          let buf = StringBuilder()
+          write_fmt_row[Msg, R](buf, @tuple.from_struct(data))
+          make_report(severity, code, buf.to_string())
+        }
+        _ =>
+          @graft.compile_error!(
+            "briar/row: report_from_struct requires an accessible record struct",
+          )
+      }
+  }
+}
